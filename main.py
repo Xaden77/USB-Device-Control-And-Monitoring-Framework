@@ -1,6 +1,9 @@
 
 import ctypes
 import logging
+import json
+import subprocess
+import re
 import sys
 import time
 import uuid
@@ -250,6 +253,84 @@ def get_device_path(lparam):
     ).split("\0", 1)[0]
 
 
+
+def extract_vid_pid(device_path):
+    """Extract standard hexadecimal VID/PID from a Windows device path."""
+    vid_match = re.search(r"VID_([0-9A-F]{4})", device_path, re.IGNORECASE)
+    pid_match = re.search(r"PID_([0-9A-F]{4})", device_path, re.IGNORECASE)
+    return (
+        vid_match.group(1).upper() if vid_match else None,
+        pid_match.group(1).upper() if pid_match else None,
+    )
+
+
+def get_present_pnp_devices():
+    """Query currently present Windows PnP USB devices."""
+    powershell_script = r"""
+    Get-PnpDevice -PresentOnly |
+    Where-Object {
+    $_.InstanceId -like 'USB\VID_*' -or
+    $_.InstanceId -like 'USBSTOR\*'
+    } |
+    Select-Object FriendlyName, InstanceId, Class, Status |
+    ConvertTo-Json -Depth 3
+    """
+
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-Command", powershell_script],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=True,
+        )
+        output = result.stdout.strip()
+        if not output:
+            return []
+        parsed = json.loads(output)
+        return parsed if isinstance(parsed, list) else [parsed]
+    except (subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        logging.warning("Could not query Windows PnP devices: %s", exc)
+        return []
+
+
+def log_device_details(device_path):
+    """Log matching Windows PnP details for a USB interface path."""
+    vid, pid = extract_vid_pid(device_path)
+    if not vid or not pid:
+        logging.info("VID/PID unavailable in interface path.")
+        return
+
+    candidates = []
+    for device in get_present_pnp_devices():
+        candidate_vid, candidate_pid = extract_vid_pid(
+            device.get("InstanceId", "")
+        )
+        if candidate_vid == vid and candidate_pid == pid:
+            candidates.append(device)
+
+    if not candidates:
+        logging.info("USB identifiers | VID: %s | PID: %s | "
+                     "PnP device details not found yet", vid, pid)
+        return
+
+    candidates.sort(
+        key=lambda item: 0 if (item.get("Class") or "").lower() == "diskdrive" else 1
+    )
+    for device in candidates:
+        logging.info(
+            "USB details | Name: %s | Class: %s | Status: %s | "
+            "VID: %s | PID: %s | Instance ID: %s",
+            device.get("FriendlyName") or "Unknown",
+            device.get("Class") or "Unknown",
+            device.get("Status") or "Unknown",
+            vid,
+            pid,
+            device.get("InstanceId") or "Unknown",
+        )
+
+
 # --------------------------------------------------
 # Main USB monitor
 # --------------------------------------------------
@@ -273,6 +354,9 @@ def main():
                 path = get_device_path(lparam)
 
                 logging.info("%s | %s", event, path)
+
+                if wparam == DBT_DEVICEARRIVAL:
+                    log_device_details(path)
 
             # Device-change messages are processed.
             return 0
