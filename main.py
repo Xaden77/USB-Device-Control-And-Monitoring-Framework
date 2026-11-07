@@ -1,488 +1,124 @@
+"""USB Device Control & Monitoring Framework - command-line entry point.
 
-import ctypes
-import logging
-import json
-import subprocess
-import re
+    python main.py                     run the monitor (same as `run`)
+    python main.py run --mode enforce  override the policy file's mode
+    python main.py scan                list USB devices and policy decisions
+    python main.py report              write CSV + HTML reports
+    python main.py verify-log          check the audit hash chain
+    python main.py restore             re-enable devices this tool blocked
+"""
+
+import argparse
 import sys
-import time
-import uuid
-from ctypes import wintypes
+from datetime import datetime
 
-# --------------------------------------------------
-# Platform validation
-# --------------------------------------------------
-
-if sys.platform != "win32":
-    raise SystemExit(
-        "This initial USB monitor supports Windows only."
-    )
-
-# --------------------------------------------------
-# Windows constants
-# --------------------------------------------------
-
-WM_DESTROY = 0x0002
-WM_QUIT = 0x0012
-WM_DEVICECHANGE = 0x0219
-
-DBT_DEVICEARRIVAL = 0x8000
-DBT_DEVICEREMOVECOMPLETE = 0x8004
-DBT_DEVTYP_DEVICEINTERFACE = 0x00000005
-
-DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000
-PM_REMOVE = 0x0001
-
-USB_DEVICE_GUID = (
-    "{A5DCBF10-6530-11D2-901F-00C04FB951ED}"
-)
-
-LRESULT = ctypes.c_ssize_t
-
-# --------------------------------------------------
-# Logging configuration
-# --------------------------------------------------
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler(
-            "usb_activity.log",
-            encoding="utf-8",
-        ),
-    ],
-)
-
-# --------------------------------------------------
-# Windows API setup
-# --------------------------------------------------
-
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-
-user32.DefWindowProcW.argtypes = [
-    wintypes.HWND,
-    wintypes.UINT,
-    wintypes.WPARAM,
-    wintypes.LPARAM,
-]
-user32.DefWindowProcW.restype = LRESULT
-
-user32.PostQuitMessage.argtypes = [ctypes.c_int]
-user32.PostQuitMessage.restype = None
-
-user32.RegisterClassW.argtypes = [ctypes.c_void_p]
-user32.RegisterClassW.restype = wintypes.ATOM
-
-user32.CreateWindowExW.argtypes = [
-    wintypes.DWORD,
-    wintypes.LPCWSTR,
-    wintypes.LPCWSTR,
-    wintypes.DWORD,
-    ctypes.c_int,
-    ctypes.c_int,
-    ctypes.c_int,
-    ctypes.c_int,
-    wintypes.HWND,
-    wintypes.HMENU,
-    wintypes.HINSTANCE,
-    ctypes.c_void_p,
-]
-user32.CreateWindowExW.restype = wintypes.HWND
-
-user32.RegisterDeviceNotificationW.argtypes = [
-    wintypes.HANDLE,
-    ctypes.c_void_p,
-    wintypes.DWORD,
-]
-user32.RegisterDeviceNotificationW.restype = wintypes.HANDLE
-
-user32.UnregisterDeviceNotification.argtypes = [
-    wintypes.HANDLE
-]
-user32.UnregisterDeviceNotification.restype = wintypes.BOOL
-
-user32.GetMessageW.argtypes = [
-    ctypes.POINTER(wintypes.MSG),
-    wintypes.HWND,
-    wintypes.UINT,
-    wintypes.UINT,
-]
-user32.GetMessageW.restype = ctypes.c_int
-
-user32.PeekMessageW.argtypes = [
-    ctypes.POINTER(wintypes.MSG),
-    wintypes.HWND,
-    wintypes.UINT,
-    wintypes.UINT,
-    wintypes.UINT,
-]
-user32.PeekMessageW.restype = wintypes.BOOL
-
-user32.TranslateMessage.argtypes = [
-    ctypes.POINTER(wintypes.MSG)
-]
-user32.TranslateMessage.restype = wintypes.BOOL
-
-user32.DispatchMessageW.argtypes = [
-    ctypes.POINTER(wintypes.MSG)
-]
-user32.DispatchMessageW.restype = LRESULT
-
-user32.DestroyWindow.argtypes = [wintypes.HWND]
-user32.DestroyWindow.restype = wintypes.BOOL
-
-user32.UnregisterClassW.argtypes = [
-    wintypes.LPCWSTR,
-    wintypes.HINSTANCE,
-]
-user32.UnregisterClassW.restype = wintypes.BOOL
-
-kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
-kernel32.GetModuleHandleW.restype = wintypes.HMODULE
-
-# --------------------------------------------------
-# Windows structures
-# --------------------------------------------------
-
-WNDPROC = ctypes.WINFUNCTYPE(
-    LRESULT,
-    wintypes.HWND,
-    wintypes.UINT,
-    wintypes.WPARAM,
-    wintypes.LPARAM,
-)
+from core import paths
+from core.event_logger import EventLogger
+from core.policy_engine import PolicyEngine, PolicyError
+from storage.database import Database
 
 
-class GUID(ctypes.Structure):
-    _fields_ = [
-        ("Data1", wintypes.DWORD),
-        ("Data2", wintypes.WORD),
-        ("Data3", wintypes.WORD),
-        ("Data4", ctypes.c_ubyte * 8),
-    ]
+def build_parser():
+    p = argparse.ArgumentParser(prog="usb-framework", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--policy", default=str(paths.POLICY_FILE))
+    p.add_argument("--db", default=str(paths.DATABASE_FILE))
+    sub = p.add_subparsers(dest="command")
+
+    run = sub.add_parser("run", help="monitor USB devices")
+    run.add_argument("--mode", choices=["audit", "enforce"])
+    run.add_argument("--no-file-audit", action="store_true")
+
+    sub.add_parser("scan", help="evaluate currently connected devices")
+
+    rep = sub.add_parser("report", help="generate reports")
+    rep.add_argument("--format", choices=["csv", "html", "both"], default="both")
+    rep.add_argument("--since", help="ISO date/time, e.g. 2026-11-01")
+    rep.add_argument("--until")
+    rep.add_argument("--out", default=str(paths.REPORT_DIR))
+
+    sub.add_parser("verify-log", help="verify audit log integrity")
+    sub.add_parser("restore", help="re-enable blocked devices")
+    return p
 
 
-class DEV_BROADCAST_HDR(ctypes.Structure):
-    _fields_ = [
-        ("dbch_size", wintypes.DWORD),
-        ("dbch_devicetype", wintypes.DWORD),
-        ("dbch_reserved", wintypes.DWORD),
-    ]
-
-
-class DEV_BROADCAST_DEVICEINTERFACE(ctypes.Structure):
-    _fields_ = [
-        ("dbcc_size", wintypes.DWORD),
-        ("dbcc_devicetype", wintypes.DWORD),
-        ("dbcc_reserved", wintypes.DWORD),
-        ("dbcc_classguid", GUID),
-        ("dbcc_name", wintypes.WCHAR * 1),
-    ]
-
-
-class DEV_BROADCAST_DEVICEINTERFACE_FILTER(ctypes.Structure):
-    _fields_ = [
-        ("dbcc_size", wintypes.DWORD),
-        ("dbcc_devicetype", wintypes.DWORD),
-        ("dbcc_reserved", wintypes.DWORD),
-        ("dbcc_classguid", GUID),
-    ]
-
-
-class WNDCLASSW(ctypes.Structure):
-    _fields_ = [
-        ("style", wintypes.UINT),
-        ("lpfnWndProc", WNDPROC),
-        ("cbClsExtra", ctypes.c_int),
-        ("cbWndExtra", ctypes.c_int),
-        ("hInstance", wintypes.HINSTANCE),
-        ("hIcon", wintypes.HICON),
-        ("hCursor", wintypes.HANDLE),
-        ("hbrBackground", wintypes.HANDLE),
-        ("lpszMenuName", wintypes.LPCWSTR),
-        ("lpszClassName", wintypes.LPCWSTR),
-    ]
-
-
-# --------------------------------------------------
-# Helper functions
-# --------------------------------------------------
-
-def parse_guid(value):
-    parsed = uuid.UUID(value.strip("{}"))
-    return GUID.from_buffer_copy(parsed.bytes_le)
-
-
-def get_device_path(lparam):
-    if not lparam:
-        return "Device path unavailable"
-
-    header = ctypes.cast(
-        lparam,
-        ctypes.POINTER(DEV_BROADCAST_HDR),
-    ).contents
-
-    if (
-        header.dbch_devicetype
-        != DBT_DEVTYP_DEVICEINTERFACE
-    ):
-        return "Device interface path unavailable"
-
-    name_offset = (
-        DEV_BROADCAST_DEVICEINTERFACE.dbcc_name.offset
-    )
-
-    max_chars = max(
-        0,
-        (
-            header.dbch_size - name_offset
-        ) // ctypes.sizeof(wintypes.WCHAR),
-    )
-
-    if max_chars == 0:
-        return "Device path unavailable"
-
-    name_address = lparam + name_offset
-
-    return ctypes.wstring_at(
-        name_address,
-        max_chars,
-    ).split("\0", 1)[0]
-
-
-
-def extract_vid_pid(device_path):
-    """Extract standard hexadecimal VID/PID from a Windows device path."""
-    vid_match = re.search(r"VID_([0-9A-F]{4})", device_path, re.IGNORECASE)
-    pid_match = re.search(r"PID_([0-9A-F]{4})", device_path, re.IGNORECASE)
-    return (
-        vid_match.group(1).upper() if vid_match else None,
-        pid_match.group(1).upper() if pid_match else None,
-    )
-
-
-def get_present_pnp_devices():
-    """Query currently present Windows PnP USB devices."""
-    powershell_script = r"""
-    Get-PnpDevice -PresentOnly |
-    Where-Object {
-    $_.InstanceId -like 'USB\VID_*' -or
-    $_.InstanceId -like 'USBSTOR\*'
-    } |
-    Select-Object FriendlyName, InstanceId, Class, Status |
-    ConvertTo-Json -Depth 3
-    """
-
+def load_policy(args):
     try:
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-             "-Command", powershell_script],
-            capture_output=True,
-            text=True,
-            timeout=8,
-            check=True,
-        )
-        output = result.stdout.strip()
-        if not output:
-            return []
-        parsed = json.loads(output)
-        return parsed if isinstance(parsed, list) else [parsed]
-    except (subprocess.SubprocessError, json.JSONDecodeError) as exc:
-        logging.warning("Could not query Windows PnP devices: %s", exc)
-        return []
+        return PolicyEngine.from_file(args.policy)
+    except PolicyError as exc:
+        raise SystemExit(f"Policy error: {exc}")
 
 
-def log_device_details(device_path):
-    """Log matching Windows PnP details for a USB interface path."""
-    vid, pid = extract_vid_pid(device_path)
-    if not vid or not pid:
-        logging.info("VID/PID unavailable in interface path.")
-        return
+def cmd_run(args, db):
+    from auditing.file_monitor import FileMonitor
+    from core.controller import Controller
+    from platforms import get_adapter
 
-    candidates = []
-    for device in get_present_pnp_devices():
-        candidate_vid, candidate_pid = extract_vid_pid(
-            device.get("InstanceId", "")
-        )
-        if candidate_vid == vid and candidate_pid == pid:
-            candidates.append(device)
+    policy = load_policy(args)
+    if args.mode:
+        policy.mode = args.mode
+    logger = EventLogger(db, paths.LOG_FILE)
 
-    if not candidates:
-        logging.info("USB identifiers | VID: %s | PID: %s | "
-                     "PnP device details not found yet", vid, pid)
-        return
+    files = None
+    if policy.file_auditing.get("enabled", True) and not args.no_file_audit:
+        files = FileMonitor(logger, policy.file_auditing, policy.suspicious)
 
-    candidates.sort(
-        key=lambda item: 0 if (item.get("Class") or "").lower() == "diskdrive" else 1
-    )
-    for device in candidates:
-        logging.info(
-            "USB details | Name: %s | Class: %s | Status: %s | "
-            "VID: %s | PID: %s | Instance ID: %s",
-            device.get("FriendlyName") or "Unknown",
-            device.get("Class") or "Unknown",
-            device.get("Status") or "Unknown",
-            vid,
-            pid,
-            device.get("InstanceId") or "Unknown",
-        )
+    Controller(policy, get_adapter(), logger, db, files).run()
 
 
-# --------------------------------------------------
-# Main USB monitor
-# --------------------------------------------------
+def cmd_scan(args, db):
+    from platforms import get_adapter
+    policy = load_policy(args)
+    adapter = get_adapter()
+    print(f"Policy mode: {policy.mode} (scan never blocks anything)\n")
+    for device in adapter.list_present_devices():
+        device = adapter.identify(device)
+        d = policy.evaluate(device)
+        print(f"{d.action.upper():5} {device.label()} type={device.device_type}")
+        print(f"      {d.reason}" + (f" | {d.rule}" if d.rule else ""))
+
+
+def cmd_report(args, db):
+    from auditing.report_generator import ReportGenerator
+    gen = ReportGenerator(db)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    out = args.out.rstrip("\\/")
+    if args.format in ("csv", "both"):
+        n = gen.export_csv(f"{out}/usb_events_{stamp}.csv", args.since, args.until)
+        print(f"CSV:  {out}/usb_events_{stamp}.csv ({n} events)")
+    if args.format in ("html", "both"):
+        n = gen.export_html(f"{out}/usb_report_{stamp}.html", args.since, args.until)
+        print(f"HTML: {out}/usb_report_{stamp}.html ({n} events)")
+
+
+def cmd_verify(args, db):
+    ok, bad = db.verify_chain()
+    if ok:
+        print("OK: audit log hash chain is intact.")
+    else:
+        print(f"FAILED: audit log was altered at or before event id {bad}.")
+        sys.exit(2)
+
+
+def cmd_restore(args, db):
+    from core.controller import Controller
+    from platforms import get_adapter
+    policy = load_policy(args)
+    logger = EventLogger(db, paths.LOG_FILE)
+    n = Controller(policy, get_adapter(), logger, db).restore_blocked()
+    print(f"Restored {n} device(s).")
+
 
 def main():
-    class_name = "USBFrameworkWindow"
-    instance = kernel32.GetModuleHandleW(None)
+    args = build_parser().parse_args()
+    args.command = args.command or "run"
+    if args.command == "run" and not hasattr(args, "mode"):
+        args.mode, args.no_file_audit = None, False
 
-    def window_proc(hwnd, message, wparam, lparam):
-        if message == WM_DEVICECHANGE:
-            if wparam in (
-                DBT_DEVICEARRIVAL,
-                DBT_DEVICEREMOVECOMPLETE,
-            ):
-                event = (
-                    "USB device arrival"
-                    if wparam == DBT_DEVICEARRIVAL
-                    else "USB device removal"
-                )
-
-                path = get_device_path(lparam)
-
-                logging.info("%s | %s", event, path)
-
-                if wparam == DBT_DEVICEARRIVAL:
-                    log_device_details(path)
-
-            # Device-change messages are processed.
-            return 0
-
-        if message == WM_DESTROY:
-            user32.PostQuitMessage(0)
-            return 0
-
-        return user32.DefWindowProcW(
-            hwnd,
-            message,
-            wparam,
-            lparam,
-        )
-
-    # Keep callback alive while Windows uses it.
-    callback = WNDPROC(window_proc)
-
-    window_class = WNDCLASSW()
-    window_class.lpfnWndProc = callback
-    window_class.hInstance = instance
-    window_class.lpszClassName = class_name
-
-    atom = user32.RegisterClassW(
-        ctypes.byref(window_class)
-    )
-
-    if not atom:
-        raise ctypes.WinError(ctypes.get_last_error())
-
-    hwnd = user32.CreateWindowExW(
-        0,
-        class_name,
-        "USB Security Monitor",
-        0,
-        0,
-        0,
-        0,
-        0,
-        None,
-        None,
-        instance,
-        None,
-    )
-
-    if not hwnd:
-        user32.UnregisterClassW(class_name, instance)
-        raise ctypes.WinError(ctypes.get_last_error())
-
-    notification = None
-
-    try:
-        device_filter = (
-            DEV_BROADCAST_DEVICEINTERFACE_FILTER()
-        )
-
-        device_filter.dbcc_size = ctypes.sizeof(
-            device_filter
-        )
-        device_filter.dbcc_devicetype = (
-            DBT_DEVTYP_DEVICEINTERFACE
-        )
-        device_filter.dbcc_classguid = parse_guid(
-            USB_DEVICE_GUID
-        )
-
-        notification = (
-            user32.RegisterDeviceNotificationW(
-                hwnd,
-                ctypes.cast(
-                    ctypes.byref(device_filter),
-                    ctypes.c_void_p,
-                ),
-                DEVICE_NOTIFY_WINDOW_HANDLE,
-            )
-        )
-
-        if not notification:
-            raise ctypes.WinError(
-                ctypes.get_last_error()
-            )
-
-        logging.info(
-            "USB monitor started. Press Ctrl+C to stop."
-        )
-
-        message = wintypes.MSG()
-
-        while True:
-            # Non-blocking message polling lets Python
-            # process Ctrl+C between polls.
-            result = user32.PeekMessageW(
-                ctypes.byref(message),
-                None,
-                0,
-                0,
-                PM_REMOVE,
-            )
-
-            if result:
-                if message.message == WM_QUIT:
-                    break
-
-                user32.TranslateMessage(
-                    ctypes.byref(message)
-                )
-
-                user32.DispatchMessageW(
-                    ctypes.byref(message)
-                )
-            else:
-                time.sleep(0.05)
-
-    except KeyboardInterrupt:
-        logging.info("Stopping USB monitor.")
-
-    finally:
-        if notification:
-            user32.UnregisterDeviceNotification(
-                notification
-            )
-
-        user32.DestroyWindow(hwnd)
-        user32.UnregisterClassW(class_name, instance)
-
-        logging.info("USB monitor stopped.")
+    db = Database(args.db)
+    handlers = {"run": cmd_run, "scan": cmd_scan, "report": cmd_report,
+                "verify-log": cmd_verify, "restore": cmd_restore}
+    handlers[args.command](args, db)
 
 
 if __name__ == "__main__":
