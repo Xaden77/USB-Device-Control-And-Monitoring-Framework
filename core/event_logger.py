@@ -11,7 +11,7 @@ from storage.database import Database
 _LEVELS = {
     "info": logging.INFO,
     "warning": logging.WARNING,
-    "alert": logging.ERROR,
+    "alert": logging.WARNING,
     "error": logging.ERROR,
 }
 
