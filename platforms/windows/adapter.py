@@ -8,8 +8,6 @@ from core.device_model import USBDevice
 from platforms.base import PlatformAdapter, EventCallback
 from platforms.windows import enforcer, monitor, pnp
 
-_STORAGE_CLASSES = {"diskdrive", "cdrom"}
-
 
 class WindowsAdapter(PlatformAdapter):
     def __init__(self, identify_retries: int = 5, retry_delay: float = 1.0):
@@ -42,8 +40,7 @@ class WindowsAdapter(PlatformAdapter):
 
         disks = tuple(
             c["InstanceId"] for c in info["children"]
-            if (c.get("Class") or "").lower() in _STORAGE_CLASSES
-            and c.get("InstanceId")
+            if device_model.is_storage_child(c.get("InstanceId"), c.get("Class"))
         )
         child_classes = {(c.get("Class") or "").lower()
                          for c in info["children"]}

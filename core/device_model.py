@@ -37,6 +37,21 @@ def is_synthetic_serial(serial: Optional[str]) -> bool:
     return bool(serial) and len(serial) > 1 and serial[1] == "&"
 
 
+_STORAGE_CHILD_PREFIXES = ("USBSTOR\\DISK", "USBSTOR\\CDROM",
+                           "SCSI\\DISK", "SCSI\\CDROM")  # SCSI\ = UASP drives
+
+
+def is_storage_child(instance_id, pnp_class=None) -> bool:
+    """True if a child device of a USB device is a disk/optical drive.
+
+    Uses the PnP class when known, and falls back to the instance-ID
+    prefix (case-insensitively) when the class lookup came back empty.
+    """
+    if (pnp_class or "").lower() in _STORAGE_CLASSES - {"wpd"}:
+        return True
+    return (instance_id or "").upper().startswith(_STORAGE_CHILD_PREFIXES)
+
+
 def classify(device_class: Optional[str], name: Optional[str] = None) -> str:
     cls = (device_class or "").lower()
     if cls in _STORAGE_CLASSES:

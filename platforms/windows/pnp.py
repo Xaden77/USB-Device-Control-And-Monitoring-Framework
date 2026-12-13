@@ -5,6 +5,7 @@ through environment variables, never interpolated into script text, so a
 hostile device name/ID cannot inject commands.
 """
 
+import base64
 import json
 import logging
 import os
@@ -12,7 +13,7 @@ import subprocess
 from typing import List, Optional
 
 _PS = ["powershell", "-NoProfile", "-NonInteractive",
-       "-ExecutionPolicy", "Bypass", "-Command"]
+       "-ExecutionPolicy", "Bypass", "-EncodedCommand"]
 
 _PRESENT_SCRIPT = r"""
 Get-PnpDevice -PresentOnly |
@@ -23,26 +24,34 @@ ConvertTo-Json -Depth 3
 
 # Walks DEVPKEY_Device_Children so storage is found regardless of whether
 # the device exposes a real serial number (USBSTOR\, SCSI\ for UASP, ...).
+# Children are looked up in a case-insensitive table: the child list uses
+# mixed case ("USBSTOR\Disk&Ven_...") while Get-PnpDevice reports upper case.
 _DESCENDANTS_SCRIPT = r"""
 $ErrorActionPreference = 'SilentlyContinue'
+$all = @{}
+foreach ($d in Get-PnpDevice -PresentOnly) { $all[$d.InstanceId] = $d }
 function Walk($id, $depth) {
     if ($depth -gt 4) { return }
     $kids = (Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_Children').Data
     foreach ($k in $kids) {
-        $d = Get-PnpDevice -InstanceId $k
-        if ($d) {
-            [pscustomobject]@{
-                FriendlyName = $d.FriendlyName; InstanceId = $d.InstanceId
-                Class = $d.Class; Status = $d.Status
-            }
+        $d = $all[$k]
+        [pscustomobject]@{
+            InstanceId = $k
+            FriendlyName = $d.FriendlyName
+            Class = $d.Class
+            Status = $d.Status
         }
         Walk $k ($depth + 1)
     }
 }
-$p = Get-PnpDevice -InstanceId $env:USB_FW_INSTANCE_ID
+$p = $all[$env:USB_FW_INSTANCE_ID]
+$parent = [pscustomobject]@{
+    FriendlyName = $p.FriendlyName
+    Class = $p.Class
+    Status = $p.Status
+}
 [pscustomobject]@{
-    Parent = if ($p) { [pscustomobject]@{
-        FriendlyName = $p.FriendlyName; Class = $p.Class; Status = $p.Status } }
+    Parent = $parent
     Children = @(Walk $env:USB_FW_INSTANCE_ID 0)
 } | ConvertTo-Json -Depth 4
 """
@@ -50,7 +59,7 @@ $p = Get-PnpDevice -InstanceId $env:USB_FW_INSTANCE_ID
 _VOLUMES_SCRIPT = r"""
 Get-Disk | Where-Object { $_.BusType -eq 'USB' } | Get-Partition |
 Where-Object { $_.DriveLetter } |
-ForEach-Object { "$($_.DriveLetter):\" } | ConvertTo-Json
+ForEach-Object { ([string]$_.DriveLetter) + ':\' } | ConvertTo-Json
 """
 
 _ACTION_SCRIPT = r"""
@@ -66,10 +75,25 @@ if ($env:USB_FW_ACTION -eq 'disable') {
 def run_powershell(script: str, extra_env: Optional[dict] = None,
                    timeout: int = 20) -> subprocess.CompletedProcess:
     env = {**os.environ, **(extra_env or {})}
+    # -EncodedCommand (base64 UTF-16LE) avoids every command-line quoting
+    # problem with multi-line scripts.
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     return subprocess.run(
-        _PS + [script], capture_output=True, text=True,
+        _PS + [encoded], capture_output=True, text=True,
         timeout=timeout, env=env,
     )
+
+
+def _short_error(stderr: str) -> str:
+    """PowerShell wraps errors in CLIXML; pull out just the message text."""
+    import re
+    text = (stderr or "").strip()
+    if not text:
+        return "<empty>"
+    parts = re.findall(r'<S S="Error">(.*?)</S>', text, flags=re.S)
+    if parts:
+        text = " ".join(p.replace("_x000D__x000A_", " ") for p in parts)
+    return re.sub(r"\s+", " ", text)[:400]
 
 
 def _as_list(value):
@@ -105,7 +129,13 @@ def get_descendants(instance_id: str) -> dict:
     except (subprocess.SubprocessError, OSError) as exc:
         logging.warning("PnP child lookup failed for %s: %s", instance_id, exc)
         return {"parent": None, "children": []}
-    data = _json_or_none(result.stdout) or {}
+    data = _json_or_none(result.stdout)
+    if data is None:
+        logging.warning(
+            "PnP child lookup for %s returned nothing usable "
+            "(exit code %s). stderr: %s", instance_id, result.returncode,
+            _short_error(result.stderr))
+        data = {}
     return {
         "parent": data.get("Parent"),
         "children": _as_list(data.get("Children")),
