@@ -1,3 +1,17 @@
-/test.py
-/.venv
-/usb_activity.log
+# Python
+__pycache__/
+*.pyc
+
+# Virtual environments
+/venv/
+/.venv/
+
+# Runtime output (created when the tool runs)
+/logs/*
+/reports/*
+storage/*.db
+*.log
+
+# Keep the empty folders in git
+!logs/.gitkeep
+!reports/.gitkeep
