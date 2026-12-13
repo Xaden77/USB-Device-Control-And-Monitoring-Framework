@@ -7,7 +7,7 @@ there; a worker thread does the slow work (PnP lookups, enforcement).
 import queue
 import threading
 import time
-from typing import Optional
+from typing import Dict, Optional
 
 from core.device_model import USBDevice, from_interface_path
 from core.event_logger import EventLogger
@@ -26,6 +26,7 @@ class Controller:
         self.db = database
         self.files = file_monitor
         self._queue: "queue.Queue" = queue.Queue()
+        self._known: Dict[str, USBDevice] = {}  # identified devices by ID
         self._worker = threading.Thread(target=self._work, daemon=True)
 
     # ------------------------------------------------------- lifecycle
@@ -52,9 +53,12 @@ class Controller:
             pass
         finally:
             self._queue.put(("stop", None))
-            self._worker.join(timeout=10)
-            if self.files:
-                self.files.stop()
+            try:
+                self._worker.join(timeout=10)
+                if self.files:
+                    self.files.stop()
+            except KeyboardInterrupt:
+                pass  # second Ctrl+C: stop waiting and exit now
             self.log.record("monitor_stopped", "USB monitor stopped")
 
     def _work(self):
@@ -67,6 +71,8 @@ class Controller:
                     self.handle_arrival(from_interface_path(payload))
                 elif kind == "removal":
                     self.handle_removal(from_interface_path(payload))
+                elif kind == "volume":
+                    self._sync_volumes()   # a drive letter came or went
                 elif kind == "scan":
                     self.initial_scan()
             except Exception as exc:  # keep the monitor alive
@@ -107,10 +113,16 @@ class Controller:
                 severity="warning", device=device, startup=startup)
             self._enforce(device)
 
+        if device.instance_id:
+            self._known[device.instance_id.upper()] = device
         if device.is_storage:
-            self._sync_volumes()
+            self._sync_volumes(wait=True)
 
     def handle_removal(self, device: USBDevice):
+        # The removal notice only carries IDs; reuse what we learned earlier
+        # so the log shows the real name and type.
+        key = (device.instance_id or "").upper()
+        device = self._known.pop(key, device)
         self.log.record("device_disconnected", f"{device.label()} removed",
                         device=device)
         self._sync_volumes()
@@ -165,11 +177,16 @@ class Controller:
 
     # ------------------------------------------------- file auditing
 
-    def _sync_volumes(self):
+    def _sync_volumes(self, wait: bool = False):
+        """Point the file watcher at the current USB volumes.
+
+        wait=True (a storage device just arrived): its drive letter can lag
+        behind the arrival, so retry for a few seconds. Otherwise one look.
+        """
         if not self.files:
             return
         roots = set(self.adapter.list_usb_volumes())
-        if not roots:  # volumes can lag the device arrival; retry briefly
+        if wait and not roots:
             for _ in range(3):
                 time.sleep(2)
                 roots = set(self.adapter.list_usb_volumes())

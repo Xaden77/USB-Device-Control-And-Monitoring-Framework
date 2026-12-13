@@ -235,7 +235,13 @@ def run_message_loop(on_event):
             if wparam in (DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE):
                 kind = "arrival" if wparam == DBT_DEVICEARRIVAL else "removal"
                 try:
-                    on_event(kind, get_device_path(lparam))
+                    path = get_device_path(lparam)
+                    if path.startswith("\\\\?\\"):
+                        on_event(kind, path)
+                    else:
+                        # Drive-letter (volume) broadcasts go to every
+                        # window; they are not USB device interfaces.
+                        on_event("volume", "")
                 except Exception:  # never let an exception cross into Windows
                     import logging
                     logging.exception("USB event callback failed")
