@@ -24,14 +24,15 @@ ConvertTo-Json -Depth 3
 
 # Walks DEVPKEY_Device_Children so storage is found regardless of whether
 # the device exposes a real serial number (USBSTOR\, SCSI\ for UASP, ...).
-# Children are looked up in a case-insensitive table: the child list uses
-# mixed case ("USBSTOR\Disk&Ven_...") while Get-PnpDevice reports upper case.
+# Every child is recorded, but only USB\ nodes (composite interfaces, hubs)
+# are walked further. Drives are leaves, and descending into e.g. Bluetooth
+# radios (dozens of nested virtual devices) made the lookup time out.
 _DESCENDANTS_SCRIPT = r"""
 $ErrorActionPreference = 'SilentlyContinue'
 $all = @{}
 foreach ($d in Get-PnpDevice -PresentOnly) { $all[$d.InstanceId] = $d }
 function Walk($id, $depth) {
-    if ($depth -gt 4) { return }
+    if ($depth -gt 3) { return }
     $kids = (Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_Children').Data
     foreach ($k in $kids) {
         $d = $all[$k]
@@ -41,7 +42,7 @@ function Walk($id, $depth) {
             Class = $d.Class
             Status = $d.Status
         }
-        Walk $k ($depth + 1)
+        if ($k -like 'USB\*') { Walk $k ($depth + 1) }
     }
 }
 $p = $all[$env:USB_FW_INSTANCE_ID]
@@ -78,10 +79,15 @@ def run_powershell(script: str, extra_env: Optional[dict] = None,
     # -EncodedCommand (base64 UTF-16LE) avoids every command-line quoting
     # problem with multi-line scripts.
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    return subprocess.run(
-        _PS + [encoded], capture_output=True, text=True,
-        timeout=timeout, env=env,
-    )
+    try:
+        return subprocess.run(
+            _PS + [encoded], capture_output=True, text=True,
+            timeout=timeout, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        # Re-raise without the (huge) encoded command in the message.
+        raise subprocess.SubprocessError(
+            f"PowerShell did not finish within {timeout} seconds") from None
 
 
 def _short_error(stderr: str) -> str:
@@ -122,23 +128,25 @@ def get_present_usb_entries() -> List[dict]:
 
 
 def get_descendants(instance_id: str) -> dict:
-    """Return {"parent": {...}|None, "children": [...]} for a USB device."""
+    """Return {"parent", "children", "failed"} for a USB device."""
     try:
         result = run_powershell(
-            _DESCENDANTS_SCRIPT, {"USB_FW_INSTANCE_ID": instance_id})
+            _DESCENDANTS_SCRIPT, {"USB_FW_INSTANCE_ID": instance_id},
+            timeout=30)
     except (subprocess.SubprocessError, OSError) as exc:
         logging.warning("PnP child lookup failed for %s: %s", instance_id, exc)
-        return {"parent": None, "children": []}
+        return {"parent": None, "children": [], "failed": True}
     data = _json_or_none(result.stdout)
     if data is None:
         logging.warning(
             "PnP child lookup for %s returned nothing usable "
             "(exit code %s). stderr: %s", instance_id, result.returncode,
             _short_error(result.stderr))
-        data = {}
+        return {"parent": None, "children": [], "failed": True}
     return {
         "parent": data.get("Parent"),
         "children": _as_list(data.get("Children")),
+        "failed": False,
     }
 
 

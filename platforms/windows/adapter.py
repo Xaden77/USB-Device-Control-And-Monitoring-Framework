@@ -10,7 +10,7 @@ from platforms.windows import enforcer, monitor, pnp
 
 
 class WindowsAdapter(PlatformAdapter):
-    def __init__(self, identify_retries: int = 5, retry_delay: float = 1.0):
+    def __init__(self, identify_retries: int = 3, retry_delay: float = 1.0):
         self._retries = identify_retries
         self._delay = retry_delay
 
@@ -26,11 +26,11 @@ class WindowsAdapter(PlatformAdapter):
         if not device.instance_id:
             return device
 
-        info = {"parent": None, "children": []}
+        info = {"parent": None, "children": [], "failed": False}
         for attempt in range(self._retries):
             info = pnp.get_descendants(device.instance_id)
-            if info["children"]:
-                break
+            if info["children"] or info.get("failed"):
+                break  # found something, or retrying a failure is pointless
             if attempt < self._retries - 1:
                 time.sleep(self._delay)
 
