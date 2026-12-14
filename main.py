@@ -1,11 +1,23 @@
 """USB Device Control & Monitoring Framework - command-line entry point.
 
-    python main.py                     run the monitor (same as `run`)
-    python main.py run --mode enforce  override the policy file's mode
-    python main.py scan                list USB devices and policy decisions
-    python main.py report              write CSV + HTML reports
-    python main.py verify-log          check the audit hash chain
-    python main.py restore             re-enable devices this tool blocked
+Monitoring
+    python main.py                      run the monitor (same as `run`)
+    python main.py run --mode enforce   override the policy file's mode
+    python main.py scan                 list connected devices + verdicts
+    python main.py restore              re-enable devices this tool blocked
+
+Managing the policy (no file editing needed)
+    python main.py allow                pick a connected device to allow
+    python main.py allow --serial SN --vid 0781 --pid 5581 --note "my stick"
+    python main.py block                pick a connected device to block
+    python main.py policy show          show mode, default and all rules
+    python main.py policy mode enforce  switch between audit and enforce
+    python main.py policy default block block or allow unlisted storage
+    python main.py policy remove allow 2   delete rule number 2 (see show)
+
+Records
+    python main.py report               write CSV + HTML reports
+    python main.py verify-log           check the audit hash chain
 """
 
 import argparse
@@ -15,7 +27,10 @@ from datetime import datetime
 from core import paths
 from core.event_logger import EventLogger
 from core.policy_engine import PolicyEngine, PolicyError
+from core.policy_store import PolicyStore
 from storage.database import Database
+
+_LIST_NAMES = {"allow": "allowlist", "block": "blocklist"}
 
 
 def build_parser():
@@ -30,6 +45,25 @@ def build_parser():
     run.add_argument("--no-file-audit", action="store_true")
 
     sub.add_parser("scan", help="evaluate currently connected devices")
+
+    for name, text in (("allow", "add a device to the allowlist"),
+                       ("block", "add a device to the blocklist")):
+        s = sub.add_parser(name, help=text)
+        s.add_argument("--vid", help="4-digit hex vendor ID")
+        s.add_argument("--pid", help="4-digit hex product ID")
+        s.add_argument("--serial", help="device serial number")
+        s.add_argument("--note", default="", help="description for the rule")
+
+    pol = sub.add_parser("policy", help="view or change the policy")
+    psub = pol.add_subparsers(dest="policy_cmd", required=True)
+    psub.add_parser("show", help="show mode, default action and rules")
+    m = psub.add_parser("mode", help="set audit or enforce mode")
+    m.add_argument("value", choices=["audit", "enforce"])
+    d = psub.add_parser("default", help="action for storage with no matching rule")
+    d.add_argument("value", choices=["allow", "block"])
+    r = psub.add_parser("remove", help="delete a rule by its number")
+    r.add_argument("which", choices=["allow", "block"])
+    r.add_argument("number", type=int)
 
     rep = sub.add_parser("report", help="generate reports")
     rep.add_argument("--format", choices=["csv", "html", "both"], default="both")
@@ -49,6 +83,8 @@ def load_policy(args):
         raise SystemExit(f"Policy error: {exc}")
 
 
+# ------------------------------------------------------------ monitoring
+
 def cmd_run(args, db):
     from auditing.file_monitor import FileMonitor
     from core.controller import Controller
@@ -63,7 +99,8 @@ def cmd_run(args, db):
     if policy.file_auditing.get("enabled", True) and not args.no_file_audit:
         files = FileMonitor(logger, policy.file_auditing, policy.suspicious)
 
-    Controller(policy, get_adapter(), logger, db, files).run()
+    Controller(policy, get_adapter(), logger, db, files,
+               policy_path=args.policy, mode_override=args.mode).run()
 
 
 def cmd_scan(args, db):
@@ -71,12 +108,145 @@ def cmd_scan(args, db):
     policy = load_policy(args)
     adapter = get_adapter()
     print(f"Policy mode: {policy.mode} (scan never blocks anything)\n")
-    for device in adapter.list_present_devices():
-        device = adapter.identify(device)
+    for number, device in enumerate(_connected(adapter), start=1):
         d = policy.evaluate(device)
-        print(f"{d.action.upper():5} {device.label()} type={device.device_type}")
-        print(f"      {d.reason}" + (f" | {d.rule}" if d.rule else ""))
+        print(f"[{number}] {d.action.upper():5} {device.label()} "
+              f"type={device.device_type}")
+        print(f"        {d.reason}" + (f" | {d.rule}" if d.rule else ""))
 
+
+def cmd_restore(args, db):
+    from core.controller import Controller
+    from platforms import get_adapter
+    policy = load_policy(args)
+    logger = EventLogger(db, paths.LOG_FILE)
+    n = Controller(policy, get_adapter(), logger, db).restore_blocked()
+    print(f"Restored {n} device(s).")
+
+
+# ------------------------------------------------------ policy management
+
+def _connected(adapter):
+    return [adapter.identify(d) for d in adapter.list_present_devices()]
+
+
+def _choose(devices, verb):
+    """Show a numbered list and return the devices the user picks."""
+    for number, device in enumerate(devices, start=1):
+        print(f"  [{number}] {device.label()} type={device.device_type}")
+    answer = input(f"Number(s) to {verb} (e.g. 1 or 1,3; blank to cancel): ").strip()
+    if not answer:
+        return []
+    try:
+        picks = [int(x) for x in answer.replace(" ", "").split(",") if x]
+    except ValueError:
+        print("Please enter numbers separated by commas.")
+        return []
+    if any(not 1 <= n <= len(devices) for n in picks):
+        print(f"Choose numbers between 1 and {len(devices)}.")
+        return []
+    return [devices[n - 1] for n in dict.fromkeys(picks)]
+
+
+def _after_change(db):
+    print("Policy saved. A running monitor picks the change up automatically.")
+    blocked = db.list_blocked()
+    if blocked:
+        print(f"Note: {len(blocked)} device(s) are still blocked from earlier. "
+              "Run `python main.py restore`, then re-plug them.")
+
+
+def _add_rule(args, db, list_key):
+    store = PolicyStore(args.policy)
+    list_name = _LIST_NAMES[list_key]
+
+    if args.serial or args.vid or args.pid:                   # explicit rule
+        added = store.add_rule(list_name, args.vid, args.pid, args.serial,
+                               args.note)
+        if added:
+            print("Rule added.")
+            _after_change(db)
+        else:
+            print("That rule already exists. Nothing changed.")
+        return
+
+    from platforms import get_adapter                         # pick from list
+    devices = _connected(get_adapter())
+    if list_key == "allow":
+        usable = [d for d in devices if d.is_storage]
+        if not usable:
+            raise SystemExit("No USB storage devices are connected. Plug the "
+                             "device in and try again (only storage is "
+                             "controlled by default).")
+        devices = usable
+    elif not devices:
+        raise SystemExit("No USB devices are connected.")
+
+    chosen = _choose(devices, list_key)
+    if not chosen:
+        print("Nothing changed.")
+        return
+
+    changed = False
+    for device in chosen:
+        if list_key == "allow" and not device.has_trusted_serial:
+            print(f"Skipped {device.label()}: it has no trustworthy serial "
+                  "number, so it cannot be allowlisted safely.")
+            continue
+        serial = device.serial if device.has_trusted_serial else None
+        added = store.add_rule(list_name, device.vid, device.pid, serial,
+                               args.note or device.name or "")
+        print(f"{'Added' if added else 'Already present'}: {device.label()}")
+        changed = changed or added
+    if changed:
+        _after_change(db)
+
+
+def cmd_allow(args, db):
+    _add_rule(args, db, "allow")
+
+
+def cmd_block(args, db):
+    _add_rule(args, db, "block")
+
+
+def cmd_policy(args, db):
+    store = PolicyStore(args.policy)
+    action = args.policy_cmd
+
+    if action == "show":
+        engine = PolicyEngine(store.load())
+        print(f"Mode:           {engine.mode}")
+        print(f"Unlisted devices: {engine.default_action}"
+              f"  (applies to: {', '.join(sorted(engine.controlled_types))})")
+        data = store.load()
+        for key, title in (("allowlist", "Allowlist"), ("blocklist", "Blocklist")):
+            rules = data.get(key, [])
+            print(f"\n{title} ({len(rules)}):")
+            if not rules:
+                print("  (empty)")
+            for number, r in enumerate(rules, start=1):
+                print(f"  [{number}] VID:{r.get('vid', '*')} PID:{r.get('pid', '*')} "
+                      f"SN:{r.get('serial', '*')}"
+                      + (f"  - {r['description']}" if r.get("description") else ""))
+        for warning in engine.warnings:
+            print(f"\nWarning: {warning}")
+    elif action == "mode":
+        store.set_mode(args.value)
+        print(f"Mode set to {args.value}.")
+        if args.value == "enforce":
+            print("Blocking needs an Administrator (Windows) / root (Linux) "
+                  "terminal. A running monitor switches over automatically.")
+    elif action == "default":
+        store.set_default_action(args.value)
+        print(f"Unlisted storage devices will now be: {args.value}.")
+    elif action == "remove":
+        removed = store.remove_rule(_LIST_NAMES[args.which], args.number)
+        print(f"Removed {args.which}list rule: {removed}")
+        _after_change(db)
+
+
+# ------------------------------------------------------------ records
 
 def cmd_report(args, db):
     from auditing.report_generator import ReportGenerator
@@ -100,15 +270,6 @@ def cmd_verify(args, db):
         sys.exit(2)
 
 
-def cmd_restore(args, db):
-    from core.controller import Controller
-    from platforms import get_adapter
-    policy = load_policy(args)
-    logger = EventLogger(db, paths.LOG_FILE)
-    n = Controller(policy, get_adapter(), logger, db).restore_blocked()
-    print(f"Restored {n} device(s).")
-
-
 def main():
     args = build_parser().parse_args()
     args.command = args.command or "run"
@@ -117,8 +278,12 @@ def main():
 
     db = Database(args.db)
     handlers = {"run": cmd_run, "scan": cmd_scan, "report": cmd_report,
-                "verify-log": cmd_verify, "restore": cmd_restore}
-    handlers[args.command](args, db)
+                "verify-log": cmd_verify, "restore": cmd_restore,
+                "allow": cmd_allow, "block": cmd_block, "policy": cmd_policy}
+    try:
+        handlers[args.command](args, db)
+    except PolicyError as exc:
+        raise SystemExit(f"Policy error: {exc}")
 
 
 if __name__ == "__main__":

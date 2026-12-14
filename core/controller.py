@@ -4,6 +4,7 @@ Events arrive on the platform's message-loop thread and are only queued
 there; a worker thread does the slow work (PnP lookups, enforcement).
 """
 
+import os
 import queue
 import threading
 import time
@@ -11,7 +12,7 @@ from typing import Dict, Optional
 
 from core.device_model import USBDevice, from_interface_path
 from core.event_logger import EventLogger
-from core.policy_engine import PolicyEngine
+from core.policy_engine import PolicyEngine, PolicyError
 from platforms.base import PlatformAdapter
 from storage.database import Database
 
@@ -19,8 +20,12 @@ from storage.database import Database
 class Controller:
     def __init__(self, policy: PolicyEngine, adapter: PlatformAdapter,
                  logger: EventLogger, database: Database,
-                 file_monitor=None):
+                 file_monitor=None, policy_path: Optional[str] = None,
+                 mode_override: Optional[str] = None):
         self.policy = policy
+        self._policy_path = policy_path
+        self._mode_override = mode_override   # e.g. `run --mode enforce`
+        self._policy_mtime = self._policy_stamp()
         self.adapter = adapter
         self.log = logger
         self.db = database
@@ -79,6 +84,42 @@ class Controller:
                 self.log.record("monitor_error", f"{kind} handling failed: {exc!r}",
                                 severity="error")
 
+    # ------------------------------------------------- policy reload
+
+    def _policy_stamp(self):
+        try:
+            return os.stat(self._policy_path).st_mtime_ns if self._policy_path else None
+        except OSError:
+            return None
+
+    def _reload_policy_if_changed(self):
+        """Pick up edits made with `allow`/`policy ...` while running."""
+        stamp = self._policy_stamp()
+        if stamp is None or stamp == self._policy_mtime:
+            return
+        self._policy_mtime = stamp
+        try:
+            new = PolicyEngine.from_file(self._policy_path)
+        except PolicyError as exc:
+            self.log.record("policy_warning",
+                            f"Policy reload failed, keeping previous policy: {exc}",
+                            severity="warning")
+            return
+        if self._mode_override:
+            new.mode = self._mode_override
+        self.policy = new
+        self.log.record("policy_reloaded",
+                        f"Policy reloaded | mode={new.mode} "
+                        f"allow={len(new.allowlist)} block={len(new.blocklist)}",
+                        mode=new.mode)
+        for warning in new.warnings:
+            self.log.record("policy_warning", warning, severity="warning")
+        if new.mode == "enforce" and not self.adapter.is_privileged():
+            self.log.record("enforcement_error",
+                            "Enforce mode is active but the process is not "
+                            "elevated; devices cannot be blocked.",
+                            severity="error")
+
     # --------------------------------------------------------- handlers
 
     def initial_scan(self):
@@ -90,6 +131,7 @@ class Controller:
 
     def handle_arrival(self, device: USBDevice, identified: bool = False,
                        startup: bool = False):
+        self._reload_policy_if_changed()
         if not identified:
             device = self.adapter.identify(device)
 
