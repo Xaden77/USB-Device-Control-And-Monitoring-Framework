@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "usb-device-control"
+version = "0.1.0"
+description = "USB device control and monitoring framework"
+requires-python = ">=3.9"
+dependencies = ["watchdog>=4.0"]
+
+[project.scripts]
+usbfw = "main:main"
+
+[project.gui-scripts]
+usbfw-gui = "gui:main"
+
+[tool.setuptools]
+py-modules = ["main", "gui"]
+
+[tool.setuptools.packages.find]
+include = ["core*", "platforms*", "auditing*", "storage*"]

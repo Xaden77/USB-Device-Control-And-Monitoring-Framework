@@ -18,11 +18,19 @@ Managing the policy (no file editing needed)
 Records
     python main.py report               write CSV + HTML reports
     python main.py verify-log           check the audit hash chain
+
+Running as a tool
+    python main.py gui                  open the desktop window
+    python main.py autostart on         start the monitor at every logon
+    python main.py autostart off|status (autostart needs an Administrator terminal)
+
+After `pip install -e .` every command above is simply `usbfw ...`.
 """
 
 import argparse
 import sys
 from datetime import datetime
+from pathlib import Path
 
 from core import paths
 from core.event_logger import EventLogger
@@ -73,10 +81,17 @@ def build_parser():
 
     sub.add_parser("verify-log", help="verify audit log integrity")
     sub.add_parser("restore", help="re-enable blocked devices")
+    sub.add_parser("gui", help="open the desktop window")
+    auto = sub.add_parser("autostart", help="start the monitor at logon")
+    auto.add_argument("action", choices=["on", "off", "status"])
     return p
 
 
 def load_policy(args):
+    if not Path(args.policy).exists():            # first run: write defaults
+        store = PolicyStore(args.policy)
+        store.save(store.load())
+        print(f"First run: created the default policy at {args.policy}")
     try:
         return PolicyEngine.from_file(args.policy)
     except PolicyError as exc:
@@ -93,7 +108,8 @@ def cmd_run(args, db):
     policy = load_policy(args)
     if args.mode:
         policy.mode = args.mode
-    logger = EventLogger(db, paths.LOG_FILE)
+    # No console when started by the Task Scheduler via pythonw.exe.
+    logger = EventLogger(db, paths.LOG_FILE, console=sys.stderr is not None)
 
     files = None
     if policy.file_auditing.get("enabled", True) and not args.no_file_audit:
@@ -122,6 +138,26 @@ def cmd_restore(args, db):
     logger = EventLogger(db, paths.LOG_FILE)
     n = Controller(policy, get_adapter(), logger, db).restore_blocked()
     print(f"Restored {n} device(s).")
+
+
+def cmd_gui(args, db):
+    try:
+        import gui
+    except ModuleNotFoundError as exc:
+        if exc.name != "gui":
+            raise
+        raise SystemExit("The desktop window is not installed: gui.py is "
+                         "missing next to main.py.")
+    gui.run_gui(args.policy, args.db)
+
+
+def cmd_autostart(args, db):
+    from core import autostart
+    ok, message = {"on": autostart.enable, "off": autostart.disable,
+                   "status": autostart.status}[args.action]()
+    print(message)
+    if not ok and args.action != "status":
+        sys.exit(1)
 
 
 # ------------------------------------------------------ policy management
@@ -279,7 +315,8 @@ def main():
     db = Database(args.db)
     handlers = {"run": cmd_run, "scan": cmd_scan, "report": cmd_report,
                 "verify-log": cmd_verify, "restore": cmd_restore,
-                "allow": cmd_allow, "block": cmd_block, "policy": cmd_policy}
+                "allow": cmd_allow, "block": cmd_block, "policy": cmd_policy,
+                "gui": cmd_gui, "autostart": cmd_autostart}
     try:
         handlers[args.command](args, db)
     except PolicyError as exc:

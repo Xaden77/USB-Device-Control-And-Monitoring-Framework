@@ -2,18 +2,24 @@
 
 All locations are resolved relative to the project root (the folder that
 contains main.py), NOT the current working directory, so the framework
-behaves the same no matter where it is launched from.
+behaves the same no matter where it is launched from. When the program is
+packaged into an .exe, the root is the folder that contains the .exe.
 
 Set the USB_FRAMEWORK_HOME environment variable to relocate everything.
 """
 
 import os
+import sys
 from pathlib import Path
 
-PROJECT_ROOT = Path(
-    os.environ.get("USB_FRAMEWORK_HOME")
-    or Path(__file__).resolve().parent.parent
-)
+
+def _default_root() -> Path:
+    if getattr(sys, "frozen", False):            # built with PyInstaller
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+PROJECT_ROOT = Path(os.environ.get("USB_FRAMEWORK_HOME") or _default_root())
 
 STORAGE_DIR = PROJECT_ROOT / "storage"
 POLICY_FILE = STORAGE_DIR / "policies.json"
