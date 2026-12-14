@@ -1,6 +1,9 @@
 # Python
 __pycache__/
 *.pyc
+*.egg-info/
+build/
+dist/
 
 # Virtual environments
 /venv/
@@ -10,6 +13,7 @@ __pycache__/
 /logs/*
 /reports/*
 storage/*.db
+storage/*.bak
 *.log
 
 # Keep the empty folders in git
