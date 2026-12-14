@@ -63,7 +63,8 @@ class Database:
         if str(path) != ":memory:":
             path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(path), check_same_thread=False,
+                                     timeout=15)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA)
@@ -93,19 +94,28 @@ class Database:
             json.dumps(details or {}, ensure_ascii=False, sort_keys=True),
         )
         with self._lock:
-            last = self._conn.execute(
-                "SELECT hash FROM events ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-            prev_hash = last["hash"] if last else _GENESIS
-            digest = _compute_hash(prev_hash, row)
-            cur = self._conn.execute(
-                "INSERT INTO events (timestamp, event_type, severity, vid, pid,"
-                " serial, device_name, device_type, instance_id, details,"
-                " prev_hash, hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (*row, prev_hash, digest),
-            )
-            self._conn.commit()
-            return cur.lastrowid
+            # BEGIN IMMEDIATE takes the database write lock first, so a second
+            # process (e.g. the monitor and the GUI) cannot read the same
+            # "last hash" and fork the chain.
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                last = self._conn.execute(
+                    "SELECT hash FROM events ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                prev_hash = last["hash"] if last else _GENESIS
+                digest = _compute_hash(prev_hash, row)
+                cur = self._conn.execute(
+                    "INSERT INTO events (timestamp, event_type, severity, vid,"
+                    " pid, serial, device_name, device_type, instance_id,"
+                    " details, prev_hash, hash)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (*row, prev_hash, digest),
+                )
+                self._conn.commit()
+                return cur.lastrowid
+            except BaseException:
+                self._conn.rollback()
+                raise
 
     def query_events(self, since: Optional[str] = None,
                      until: Optional[str] = None,
@@ -128,6 +138,24 @@ class Database:
             args.append(int(limit))
         with self._lock:
             rows = self._conn.execute(sql, args).fetchall()
+        result = []
+        for r in rows:
+            item = dict(r)
+            item["details"] = json.loads(item["details"] or "{}")
+            result.append(item)
+        return result
+
+    def recent_events(self, limit: int = 300, after_id: int = 0) -> List[dict]:
+        """Newest `limit` events, or every event after `after_id` (oldest first)."""
+        with self._lock:
+            if after_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?",
+                    (after_id, int(limit))).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM (SELECT * FROM events ORDER BY id DESC"
+                    " LIMIT ?) ORDER BY id", (int(limit),)).fetchall()
         result = []
         for r in rows:
             item = dict(r)
