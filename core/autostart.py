@@ -16,10 +16,17 @@ TASK_NAME = "USBFrameworkMonitor"
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 
 
+WINDOWED_EXE = "usbfw-gui.exe"   # built from launcher_gui.py, no console
+
+
 def monitor_command() -> List[str]:
     """The command line the scheduled task will run."""
     if getattr(sys, "frozen", False):                 # packaged .exe
-        return [sys.executable, "run"]
+        # Prefer the windowed build next to us, so no console window
+        # appears at every logon; fall back to whichever exe this is.
+        exe = Path(sys.executable)
+        windowed = exe.with_name(WINDOWED_EXE)
+        return [str(windowed if windowed.exists() else exe), "run"]
     exe = Path(sys.executable)
     windowless = exe.with_name("pythonw.exe")
     if windowless.exists():

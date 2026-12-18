@@ -186,11 +186,23 @@ class Backend:
         with open(paths.LOG_DIR / "monitor_errors.log", "a",
                   encoding="utf-8") as err:
             self._monitor = subprocess.Popen(
-                [sys.executable, str(PROJECT_DIR / "main.py"),
-                 "--policy", self.policy_path, "--db", self.db_path, "run"],
-                stdout=subprocess.DEVNULL, stderr=err, cwd=str(PROJECT_DIR),
+                self.monitor_command_line(),
+                stdout=subprocess.DEVNULL, stderr=err,
+                cwd=str(paths.PROJECT_ROOT),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return True
+
+    def monitor_command_line(self) -> List[str]:
+        """How to start `run` as a separate process.
+
+        From source: python main.py ... run. From a packaged .exe there is
+        no Python or main.py, so the exe itself is started with `run`
+        (usbfw.exe and usbfw-gui.exe both accept CLI arguments).
+        """
+        args = ["--policy", self.policy_path, "--db", self.db_path, "run"]
+        if getattr(sys, "frozen", False):
+            return [sys.executable] + args
+        return [sys.executable, str(PROJECT_DIR / "main.py")] + args
 
     def stop_monitor(self) -> bool:
         proc = self._monitor
