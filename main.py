@@ -6,6 +6,12 @@ Monitoring
     python main.py scan                 list connected devices + verdicts
     python main.py restore              re-enable devices this tool blocked
 
+Emergency: turn off ALL USB storage (needs an Administrator terminal)
+    python main.py lockdown on --minutes 30   lock for 30 minutes
+    python main.py lockdown on                lock until `lockdown off`
+    python main.py lockdown off               lift it now
+    python main.py lockdown status
+
 Managing the policy (no file editing needed)
     python main.py allow                pick a connected device to allow
     python main.py allow --serial SN --vid 0781 --pid 5581 --note "my stick"
@@ -81,6 +87,13 @@ def build_parser():
 
     sub.add_parser("verify-log", help="verify audit log integrity")
     sub.add_parser("restore", help="re-enable blocked devices")
+    lock = sub.add_parser("lockdown",
+                          help="temporarily disable ALL USB storage")
+    lock.add_argument("action", choices=["on", "off", "status"])
+    lock.add_argument("--minutes", type=int,
+                      help="lift automatically after this many minutes")
+    lock.add_argument("--keep-connected", action="store_true",
+                      help="leave drives that are already plugged in working")
     sub.add_parser("gui", help="open the desktop window")
     auto = sub.add_parser("autostart", help="start the monitor at logon")
     auto.add_argument("action", choices=["on", "off", "status"])
@@ -110,12 +123,14 @@ def cmd_run(args, db):
         policy.mode = args.mode
     # No console when started by the Task Scheduler via pythonw.exe.
     logger = EventLogger(db, paths.LOG_FILE, console=sys.stderr is not None)
+    adapter = get_adapter()
 
     files = None
     if policy.file_auditing.get("enabled", True) and not args.no_file_audit:
-        files = FileMonitor(logger, policy.file_auditing, policy.suspicious)
+        files = FileMonitor(logger, policy.file_auditing, policy.suspicious,
+                            user_provider=adapter.current_user)
 
-    Controller(policy, get_adapter(), logger, db, files,
+    Controller(policy, adapter, logger, db, files,
                policy_path=args.policy, mode_override=args.mode).run()
 
 
@@ -138,6 +153,39 @@ def cmd_restore(args, db):
     logger = EventLogger(db, paths.LOG_FILE)
     n = Controller(policy, get_adapter(), logger, db).restore_blocked()
     print(f"Restored {n} device(s).")
+
+
+def cmd_lockdown(args, db):
+    from core.lockdown import StorageLockdown
+    from platforms import get_adapter
+    lockdown = StorageLockdown(get_adapter(), db,
+                               EventLogger(db, paths.LOG_FILE))
+    if args.action == "status":
+        if lockdown.check_expiry():
+            print("The lockdown had expired and has now been lifted.")
+        st = lockdown.status()
+        if not st["active"]:
+            print("USB storage lockdown: OFF")
+        else:
+            print("USB storage lockdown: ON since " + str(st["since"]) + " UTC"
+                  + (f", until {st['until']} UTC" if st["until"]
+                     else ", no end time"))
+            print(f"Connected disks disabled by it: {st['disabled_disks']}")
+        if st["drivers_locked"] is not None:
+            print("Storage drivers disabled in the OS: "
+                  + ("yes" if st["drivers_locked"] else "no"))
+        return
+    if args.action == "on":
+        ok, message = lockdown.enable(args.minutes,
+                                      include_connected=not args.keep_connected)
+        if ok and args.minutes:
+            print("Note: the lockdown is lifted on time only while the "
+                  "monitor runs (or when `lockdown status` is run).")
+    else:
+        ok, message = lockdown.disable()
+    print(message)
+    if not ok:
+        sys.exit(1)
 
 
 def cmd_gui(args, db):
@@ -316,7 +364,8 @@ def main():
     handlers = {"run": cmd_run, "scan": cmd_scan, "report": cmd_report,
                 "verify-log": cmd_verify, "restore": cmd_restore,
                 "allow": cmd_allow, "block": cmd_block, "policy": cmd_policy,
-                "gui": cmd_gui, "autostart": cmd_autostart}
+                "gui": cmd_gui, "autostart": cmd_autostart,
+                "lockdown": cmd_lockdown}
     try:
         handlers[args.command](args, db)
     except PolicyError as exc:

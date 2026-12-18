@@ -83,10 +83,15 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaises(PolicyError):
             PolicyEngine({"blocklist": [{"vid": "ZZZZ"}]})
 
-    def test_default_policy_file_loads(self):
-        p = PolicyEngine.from_file(
-            Path(__file__).resolve().parent.parent / "storage" / "policies.json")
+    def test_default_policy_is_safe(self):
+        # storage/policies.json is per-machine and not in git; a fresh clone
+        # starts from DEFAULT_POLICY (written on first run by main.py).
+        from core.policy_store import DEFAULT_POLICY
+        p = PolicyEngine(DEFAULT_POLICY)
         self.assertEqual(p.mode, "audit")
+        self.assertEqual(p.default_action, "block")
+        self.assertEqual((p.allowlist, p.blocklist), ([], []))
+        self.assertEqual(p.warnings, [])
 
 
 class DatabaseTests(unittest.TestCase):

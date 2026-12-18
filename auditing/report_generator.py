@@ -94,6 +94,7 @@ class ReportGenerator:
             ("Devices connected", t.get("device_connected", 0)),
             ("Unauthorized attempts", t.get("unauthorized_attempt", 0)),
             ("Enforcement actions", t.get("enforcement_action", 0)),
+            ("Spoofing / BadUSB alerts", t.get("suspicious_device", 0)),
             ("Suspicious activity", t.get("suspicious_activity", 0)),
             ("File events", sum(t.get(k, 0) for k in _FILE_EVENTS)),
         ]
@@ -136,18 +137,27 @@ th{{background:#f6f8fa}} .scroll{{overflow-x:auto}} .muted{{color:#6e7781}}
        [[e["timestamp"], e["vid"], e["pid"], e["serial"], e["device_name"], msg(e)]
         for e in pick("unauthorized_attempt")])}
 
+<h2>Spoofing and BadUSB indicators</h2>
+{table(["Time", "Indicator", "VID", "PID", "Serial", "Detail"],
+       [[e["timestamp"], e["details"].get("reason"), e["vid"], e["pid"],
+         e["serial"], msg(e)] for e in pick("suspicious_device")])}
+
 <h2>Enforcement actions</h2>
 {table(["Time", "Severity", "Name", "Detail"],
        [[e["timestamp"], e["severity"], e["device_name"], msg(e)]
-        for e in pick("enforcement_action", "enforcement_error", "enforcement_skipped")])}
+        for e in pick("enforcement_action", "enforcement_error",
+                      "enforcement_skipped", "storage_lockdown",
+                      "lockdown_blocked")])}
 
 <h2>Suspicious activity</h2>
-{table(["Time", "Detail"],
-       [[e["timestamp"], msg(e)] for e in pick("suspicious_activity")])}
+{table(["Time", "Reason", "User", "Detail"],
+       [[e["timestamp"], e["details"].get("reason"), e["details"].get("user"),
+         msg(e)] for e in pick("suspicious_activity")])}
 
 <h2>File activity {('(latest ' + str(max_file_rows) + ' of ' + str(len(file_rows)) + ')') if len(file_rows) > max_file_rows else ''}</h2>
-{table(["Time", "Action", "Path", "Size (bytes)", "SHA-256"],
-       [[e["timestamp"], e["event_type"], e["details"].get("dest") or e["details"].get("path"),
+{table(["Time", "Action", "User", "Path", "Size (bytes)", "SHA-256"],
+       [[e["timestamp"], e["event_type"], e["details"].get("user"),
+         e["details"].get("dest") or e["details"].get("path"),
          e["details"].get("size_bytes"), e["details"].get("sha256")]
         for e in file_rows[-max_file_rows:]])}
 </body></html>"""

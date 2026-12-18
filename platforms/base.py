@@ -1,7 +1,8 @@
 """Interface every OS adapter implements (the 'Platform Abstraction' layer)."""
 
 from abc import ABC, abstractmethod
-from typing import Callable, List, Tuple
+import getpass
+from typing import Callable, List, Optional, Tuple
 
 from core.device_model import USBDevice
 
@@ -38,3 +39,31 @@ class PlatformAdapter(ABC):
     @abstractmethod
     def unblock(self, instance_id: str) -> Tuple[bool, str]:
         """Re-enable one device. Returns (success, message)."""
+
+    # ---- optional capabilities (defaults: generic / unsupported) ----
+
+    def current_user(self) -> str:
+        """The user signed in at the machine (who is at the keyboard).
+
+        Default: the account this process runs as. Adapters override this
+        with the interactive session's user where the OS can report it.
+        """
+        try:
+            return getpass.getuser()
+        except Exception:
+            return "unknown"
+
+    def lock_storage(self) -> Tuple[bool, str, dict]:
+        """Stop the OS from loading USB storage drivers, machine-wide.
+
+        Returns (success, message, restore_token); pass the token back to
+        unlock_storage() so the previous configuration is restored exactly.
+        """
+        return False, "USB storage lockdown is not supported on this platform", {}
+
+    def unlock_storage(self, token: dict) -> Tuple[bool, str]:
+        return False, "USB storage lockdown is not supported on this platform"
+
+    def storage_locked(self) -> Optional[bool]:
+        """True/False if known, None if this platform cannot tell."""
+        return None

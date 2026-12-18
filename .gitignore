@@ -12,6 +12,8 @@ dist/
 # Runtime output (created when the tool runs)
 /logs/*
 /reports/*
+# Per-machine policy (holds device serials); created on first run
+storage/policies.json
 storage/*.db
 storage/*.bak
 *.log

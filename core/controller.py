@@ -12,12 +12,15 @@ from typing import Dict, Optional
 
 from core.device_model import USBDevice, from_interface_path
 from core.event_logger import EventLogger
-from core.policy_engine import PolicyEngine, PolicyError
+from core.lockdown import StorageLockdown
+from core.policy_engine import Decision, PolicyEngine, PolicyError
+from core.threat_detector import ThreatDetector, settings as threat_settings
 from platforms.base import PlatformAdapter
 from storage.database import Database
 
 
 class Controller:
+    TICK_SECONDS = 30       # how often timed jobs (lockdown expiry) run
     def __init__(self, policy: PolicyEngine, adapter: PlatformAdapter,
                  logger: EventLogger, database: Database,
                  file_monitor=None, policy_path: Optional[str] = None,
@@ -33,6 +36,8 @@ class Controller:
         self._queue: "queue.Queue" = queue.Queue()
         self._known: Dict[str, USBDevice] = {}  # identified devices by ID
         self._worker = threading.Thread(target=self._work, daemon=True)
+        self.threats = ThreatDetector(database)
+        self.lockdown = StorageLockdown(adapter, database, logger)
 
     # ------------------------------------------------------- lifecycle
 
@@ -68,7 +73,10 @@ class Controller:
 
     def _work(self):
         while True:
-            kind, payload = self._queue.get()
+            try:
+                kind, payload = self._queue.get(timeout=self.TICK_SECONDS)
+            except queue.Empty:
+                kind, payload = "tick", None
             if kind == "stop":
                 return
             try:
@@ -79,7 +87,10 @@ class Controller:
                 elif kind == "volume":
                     self._sync_volumes()   # a drive letter came or went
                 elif kind == "scan":
+                    self.lockdown.check_expiry()
                     self.initial_scan()
+                elif kind == "tick":
+                    self.lockdown.check_expiry()
             except Exception as exc:  # keep the monitor alive
                 self.log.record("monitor_error", f"{kind} handling failed: {exc!r}",
                                 severity="error")
@@ -135,12 +146,35 @@ class Controller:
         if not identified:
             device = self.adapter.identify(device)
 
+        # Before device_connected is written: history = earlier sightings.
+        findings = self.threats.inspect(device, self.policy, startup)
+
         origin = "present at startup" if startup else "connected"
+        hid = (f" | hid={','.join(device.hid_classes)}"
+               if device.hid_classes else "")
         self.log.record("device_connected",
-                        f"{device.label()} {origin} | type={device.device_type}",
-                        device=device, startup=startup)
+                        f"{device.label()} {origin} | type={device.device_type}"
+                        + hid, device=device, startup=startup,
+                        hid_classes=list(device.hid_classes))
+
+        for finding in findings:
+            self.log.record("suspicious_device", finding.message,
+                            severity=finding.severity, device=device,
+                            reason=finding.kind)
+
+        if device.is_storage and self.lockdown.is_active():
+            self.log.record("lockdown_blocked",
+                            f"{device.label()} connected during USB storage "
+                            "lockdown; storage drivers are disabled",
+                            severity="warning", device=device)
 
         decision = self.policy.evaluate(device)
+        blocking = [f.kind for f in findings if f.blocking]
+        if (decision.allowed and blocking
+                and threat_settings(self.policy.threat_detection)["block_on_spoof"]):
+            decision = Decision("block", "threat",
+                                "Overridden by spoofing/BadUSB indicators: "
+                                + ", ".join(blocking))
         self.log.record(
             "authorization_decision",
             f"{decision.action.upper()} | {decision.reason}"
@@ -201,9 +235,13 @@ class Controller:
                                 target=instance_id)
 
     def restore_blocked(self) -> int:
-        """Re-enable every device this framework disabled (recovery)."""
+        """Re-enable every device this framework disabled (recovery).
+        Disks disabled by an active storage lockdown are left alone."""
         restored = 0
+        locked = self.lockdown.is_active()
         for row in self.db.list_blocked():
+            if locked and row.get("reason") == "lockdown":
+                continue  # lifted by `lockdown off`, not by restore
             ok, message = self.adapter.unblock(row["instance_id"])
             if ok:
                 self.db.remove_blocked(row["instance_id"])

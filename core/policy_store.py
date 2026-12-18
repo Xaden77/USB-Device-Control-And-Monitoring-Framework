@@ -26,9 +26,14 @@ DEFAULT_POLICY = {
     "suspicious_activity": {
         "burst_threshold": 50,
         "burst_window_seconds": 60,
+        "large_file_mb": 500,
+        "volume_threshold_mb": 1024,
+        "volume_window_seconds": 300,
         "sensitive_extensions": [".kdbx", ".pst", ".ost", ".sql", ".bak",
                                  ".pem", ".key", ".pfx", ".db"],
     },
+    "threat_detection": {"enabled": True, "alert_new_hid": True,
+                         "block_on_spoof": True},
 }
 
 LISTS = ("allowlist", "blocklist")

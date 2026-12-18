@@ -113,6 +113,18 @@ class PolicyEngine:
 
         self.file_auditing = config.get("file_auditing", {})
         self.suspicious = config.get("suspicious_activity", {})
+        self.threat_detection = config.get("threat_detection", {})
+        for key, value in self.threat_detection.items():
+            if not isinstance(value, bool):
+                raise PolicyError(f"threat_detection.{key} must be true or false")
+        for key in ("burst_threshold", "burst_window_seconds", "large_file_mb",
+                    "volume_threshold_mb", "volume_window_seconds"):
+            value = self.suspicious.get(key)
+            if value is not None and (isinstance(value, bool)
+                                      or not isinstance(value, (int, float))
+                                      or value <= 0):
+                raise PolicyError(
+                    f"suspicious_activity.{key} must be a positive number")
 
     @classmethod
     def from_file(cls, path) -> "PolicyEngine":

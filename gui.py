@@ -26,9 +26,9 @@ from storage.database import Database
 
 try:
     import tkinter as tk
-    from tkinter import messagebox, ttk
+    from tkinter import messagebox, simpledialog, ttk
 except ImportError:                                   # pragma: no cover
-    tk = ttk = messagebox = None
+    tk = ttk = messagebox = simpledialog = None
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
@@ -140,6 +140,34 @@ class Backend:
         ReportGenerator(self.db).export_html(target)
         return target
 
+    # ------------------------------------------------------ lockdown
+
+    def _lockdown(self):
+        from core.lockdown import StorageLockdown
+        return StorageLockdown(self.adapter(), self.db,
+                               EventLogger(self.db, paths.LOG_FILE,
+                                           console=False))
+
+    def lockdown_on(self, minutes: Optional[int]) -> str:
+        ok, message = self._lockdown().enable(minutes or None)
+        if not ok:
+            raise RuntimeError(message)
+        return message
+
+    def lockdown_off(self) -> str:
+        ok, message = self._lockdown().disable()
+        if not ok:
+            raise RuntimeError(message)
+        return message
+
+    def lockdown_summary(self) -> str:
+        """Cheap (database only), so the window can call it every tick."""
+        if self.db.get_setting("lockdown_active") != "1":
+            return ""
+        until = self.db.get_setting("lockdown_until")
+        return ("USB STORAGE LOCKDOWN ON"
+                + (f" until {until[11:16]} UTC" if until else ""))
+
     # ------------------------------------------------------- monitor
     # The monitor runs as its own process (`main.py run`), so closing or
     # crashing the window never leaves protection half-stopped, and it
@@ -224,6 +252,7 @@ class App:
         self.mode_var = tk.StringVar(value="audit")
         self.default_var = tk.StringVar(value="block")
         self.monitor_var = tk.StringVar(value="Monitor: stopped")
+        self.lockdown_var = tk.StringVar(value="")
 
         self._build()
         self.refresh_policy()
@@ -240,6 +269,8 @@ class App:
         admin = "yes" if self.b.is_admin() else "no (blocking will not work)"
         ttk.Label(head, text=f"Administrator / root: {admin}").pack(side="left")
         ttk.Label(head, textvariable=self.monitor_var).pack(side="right")
+        ttk.Label(head, textvariable=self.lockdown_var, foreground=_BAD,
+                  padding=(0, 0, 16, 0)).pack(side="right")
 
         self.tabs = ttk.Notebook(self.root)
         self.tabs.pack(fill="both", expand=True, padx=10, pady=4)
@@ -335,6 +366,10 @@ class App:
                    command=self.on_report).pack(side="left")
         ttk.Button(bar, text="Verify log",
                    command=self.on_verify).pack(side="left", padx=6)
+        ttk.Button(bar, text="Lift lockdown",
+                   command=self.on_lockdown_off).pack(side="right")
+        ttk.Button(bar, text="Lock ALL USB storage...",
+                   command=self.on_lockdown_on).pack(side="right", padx=6)
 
         cols = [("time", "Time (UTC)"), ("type", "Event"),
                 ("sev", "Level"), ("msg", "Details")]
@@ -527,6 +562,10 @@ class App:
         except Exception as exc:                      # keep the clock running
             self.status(f"Activity refresh failed: {exc}")
 
+        try:
+            self.lockdown_var.set(self.b.lockdown_summary())
+        except Exception:
+            pass
         running = self.b.monitor_running()
         if running:
             self.monitor_var.set("Monitor: RUNNING")
@@ -580,6 +619,34 @@ class App:
             self.status(f"Report saved: {value}")
             webbrowser.open(Path(value).resolve().as_uri())
         self.run_async(self.b.make_report, done, "Building report...")
+
+    def on_lockdown_on(self):
+        minutes = simpledialog.askinteger(
+            "Lock all USB storage",
+            "Every USB drive, allowlisted ones included, will stop working,\n"
+            "including drives that are plugged in now.\n\n"
+            "Lift automatically after how many minutes? (0 = never)",
+            parent=self.root, minvalue=0, maxvalue=7 * 24 * 60,
+            initialvalue=30)
+        if minutes is None:
+            return
+        def done(ok, value):
+            if ok:
+                self.status(value)
+                self.refresh_devices()
+            else:
+                messagebox.showerror("Lockdown failed", str(value))
+        self.run_async(lambda: self.b.lockdown_on(minutes), done,
+                       "Locking USB storage...")
+
+    def on_lockdown_off(self):
+        def done(ok, value):
+            if ok:
+                self.status(value)
+                self.refresh_devices()
+            else:
+                messagebox.showerror("Could not lift lockdown", str(value))
+        self.run_async(self.b.lockdown_off, done, "Lifting lockdown...")
 
     def on_verify(self):
         ok, bad = self.b.verify()

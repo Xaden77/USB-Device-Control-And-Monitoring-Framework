@@ -6,7 +6,7 @@ from typing import List, Tuple
 from core import device_model
 from core.device_model import USBDevice
 from platforms.base import PlatformAdapter, EventCallback
-from platforms.windows import enforcer, monitor, pnp
+from platforms.windows import enforcer, monitor, pnp, session
 
 
 class WindowsAdapter(PlatformAdapter):
@@ -44,10 +44,14 @@ class WindowsAdapter(PlatformAdapter):
         )
         child_classes = {(c.get("Class") or "").lower()
                          for c in info["children"]}
+        hid_classes = tuple(sorted(child_classes & device_model.HID_CLASSES))
+        if (pnp_class or "").lower() in device_model.HID_CLASSES:
+            hid_classes = tuple(sorted(set(hid_classes)
+                                       | {(pnp_class or "").lower()}))
 
         if disks:
-            dtype = "storage"
-        elif child_classes & {"hidclass", "keyboard", "mouse"}:
+            dtype = "storage"          # hid_classes still recorded (BadUSB)
+        elif hid_classes:
             dtype = "hid"
         else:
             dtype = device_model.classify(pnp_class, name)
@@ -55,6 +59,7 @@ class WindowsAdapter(PlatformAdapter):
         return device.with_updates(
             name=name, device_class=pnp_class,
             device_type=dtype, storage_instance_ids=disks,
+            hid_classes=hid_classes,
         )
 
     def list_present_devices(self) -> List[USBDevice]:
@@ -71,6 +76,18 @@ class WindowsAdapter(PlatformAdapter):
 
     def is_privileged(self) -> bool:
         return enforcer.is_admin()
+
+    def current_user(self) -> str:
+        return session.console_user()
+
+    def lock_storage(self):
+        return enforcer.lock_storage_drivers()
+
+    def unlock_storage(self, token):
+        return enforcer.unlock_storage_drivers(token)
+
+    def storage_locked(self):
+        return enforcer.storage_drivers_locked()
 
     def block(self, instance_id: str) -> Tuple[bool, str]:
         return enforcer.disable(instance_id)

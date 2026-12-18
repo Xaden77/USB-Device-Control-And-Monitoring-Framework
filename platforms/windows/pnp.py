@@ -25,7 +25,8 @@ ConvertTo-Json -Depth 3
 # Walks DEVPKEY_Device_Children so storage is found regardless of whether
 # the device exposes a real serial number (USBSTOR\, SCSI\ for UASP, ...).
 # Every child is recorded, but only USB\ nodes (composite interfaces, hubs)
-# are walked further. Drives are leaves, and descending into e.g. Bluetooth
+# and HID\ nodes (so a Keyboard child under HIDClass is seen) are walked
+# further. Drives are leaves, and descending into e.g. Bluetooth
 # radios (dozens of nested virtual devices) made the lookup time out.
 _DESCENDANTS_SCRIPT = r"""
 $ErrorActionPreference = 'SilentlyContinue'
@@ -42,7 +43,7 @@ function Walk($id, $depth) {
             Class = $d.Class
             Status = $d.Status
         }
-        if ($k -like 'USB\*') { Walk $k ($depth + 1) }
+        if ($k -like 'USB\*' -or $k -like 'HID\*') { Walk $k ($depth + 1) }
     }
 }
 $p = $all[$env:USB_FW_INSTANCE_ID]

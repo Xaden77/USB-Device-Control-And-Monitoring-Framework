@@ -43,7 +43,13 @@ CREATE TABLE IF NOT EXISTS blocked_devices (
     pid         TEXT,
     serial      TEXT,
     name        TEXT,
-    blocked_at  TEXT NOT NULL
+    blocked_at  TEXT NOT NULL,
+    reason      TEXT NOT NULL DEFAULT 'policy'
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT
 );
 """
 
@@ -68,7 +74,16 @@ class Database:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA)
+            self._migrate()
             self._conn.commit()
+
+    def _migrate(self):
+        """Bring databases created by older versions up to date."""
+        cols = {r["name"] for r in
+                self._conn.execute("PRAGMA table_info(blocked_devices)")}
+        if "reason" not in cols:
+            self._conn.execute("ALTER TABLE blocked_devices ADD COLUMN "
+                               "reason TEXT NOT NULL DEFAULT 'policy'")
 
     def close(self):
         with self._lock:
@@ -163,6 +178,27 @@ class Database:
             result.append(item)
         return result
 
+    def device_sightings(self, vid: Optional[str] = None,
+                         pid: Optional[str] = None,
+                         serial: Optional[str] = None) -> List[dict]:
+        """Earlier device_connected events matching every given identifier
+        (case-insensitive). Used to spot identities that change over time."""
+        sql = "SELECT * FROM events WHERE event_type = 'device_connected'"
+        args: list = []
+        for column, value in (("vid", vid), ("pid", pid), ("serial", serial)):
+            if value:
+                sql += f" AND UPPER({column}) = ?"
+                args.append(value.upper())
+        sql += " ORDER BY id"
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        result = []
+        for r in rows:
+            item = dict(r)
+            item["details"] = json.loads(item["details"] or "{}")
+            result.append(item)
+        return result
+
     def verify_chain(self) -> Tuple[bool, Optional[int]]:
         """Return (ok, id_of_first_bad_row)."""
         with self._lock:
@@ -181,12 +217,15 @@ class Database:
 
     # ------------------------------------------------- blocked devices
 
-    def add_blocked(self, instance_id: str, device: dict):
+    def add_blocked(self, instance_id: str, device: dict,
+                    reason: str = "policy"):
+        """reason: 'policy' (allow/blocklist) or 'lockdown' (storage lockdown)."""
         with self._lock:
             self._conn.execute(
-                "INSERT OR REPLACE INTO blocked_devices VALUES (?,?,?,?,?,?)",
+                "INSERT OR REPLACE INTO blocked_devices (instance_id, vid, pid,"
+                " serial, name, blocked_at, reason) VALUES (?,?,?,?,?,?,?)",
                 (instance_id, device.get("vid"), device.get("pid"),
-                 device.get("serial"), device.get("name"), utc_now()),
+                 device.get("serial"), device.get("name"), utc_now(), reason),
             )
             self._conn.commit()
 
@@ -198,9 +237,29 @@ class Database:
             )
             self._conn.commit()
 
-    def list_blocked(self) -> List[dict]:
+    def list_blocked(self, reason: Optional[str] = None) -> List[dict]:
+        sql, args = "SELECT * FROM blocked_devices", []
+        if reason:
+            sql, args = sql + " WHERE reason = ?", [reason]
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM blocked_devices ORDER BY blocked_at"
-            ).fetchall()
+            rows = self._conn.execute(sql + " ORDER BY blocked_at",
+                                      args).fetchall()
         return [dict(r) for r in rows]
+
+    # -------------------------------------------------------- settings
+
+    def get_setting(self, key: str, default: Optional[str] = None):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return default if row is None else row["value"]
+
+    def set_setting(self, key: str, value: Optional[str]):
+        with self._lock:
+            if value is None:
+                self._conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+            else:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO settings VALUES (?, ?)",
+                    (key, value))
+            self._conn.commit()

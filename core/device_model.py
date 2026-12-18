@@ -15,6 +15,7 @@ DEVICE_TYPES = ("storage", "hid", "hub", "other")
 
 _STORAGE_CLASSES = {"diskdrive", "cdrom", "wpd"}
 _HID_CLASSES = {"hidclass", "keyboard", "mouse"}
+HID_CLASSES = frozenset(_HID_CLASSES)
 
 
 def extract_vid_pid(text: str) -> Tuple[Optional[str], Optional[str]]:
@@ -35,6 +36,21 @@ def is_synthetic_serial(serial: Optional[str]) -> bool:
     the physical device. Such values must never be used as trust anchors.
     """
     return bool(serial) and len(serial) > 1 and serial[1] == "&"
+
+
+def is_placeholder_serial(serial: Optional[str]) -> bool:
+    """True for 'serials' that many unrelated devices share.
+
+    Cheap devices often report values such as 000000000, 0123456789ABCDEF
+    or a firmware version (01.00.00). They are real strings, not ones
+    Windows made up, but they do not identify one physical device, so
+    identity history (spoof detection) must not rely on them.
+    """
+    text = re.sub(r"[^0-9A-Z]", "", (serial or "").upper())
+    if len(text) < 6 or len(set(text)) <= 2:
+        return True
+    return text in ("0123456789", "0123456789ABCDEF", "123456789",
+                    "1234567890", "ABCDEF")
 
 
 _STORAGE_CHILD_PREFIXES = ("USBSTOR\\DISK", "USBSTOR\\CDROM",
@@ -76,6 +92,9 @@ class USBDevice:
     # Instance IDs of child disk devices; these are what gets disabled
     # when a storage device is blocked (the USB parent is left alone).
     storage_instance_ids: Tuple[str, ...] = field(default_factory=tuple)
+    # Lower-case PnP classes of HID-type child devices (hidclass, keyboard,
+    # mouse). A storage device that also has these is a BadUSB indicator.
+    hid_classes: Tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def serial_is_synthetic(self) -> bool:
@@ -84,6 +103,19 @@ class USBDevice:
     @property
     def has_trusted_serial(self) -> bool:
         return bool(self.serial) and not self.serial_is_synthetic
+
+    @property
+    def has_unique_serial(self) -> bool:
+        """A real serial that is also specific enough to track identity."""
+        return self.has_trusted_serial and not is_placeholder_serial(self.serial)
+
+    @property
+    def has_hid_interface(self) -> bool:
+        return self.device_type == "hid" or bool(self.hid_classes)
+
+    @property
+    def has_keyboard(self) -> bool:
+        return "keyboard" in self.hid_classes
 
     @property
     def is_storage(self) -> bool:
@@ -95,6 +127,7 @@ class USBDevice:
     def to_dict(self) -> dict:
         data = asdict(self)
         data["storage_instance_ids"] = list(self.storage_instance_ids)
+        data["hid_classes"] = list(self.hid_classes)
         data["serial_is_synthetic"] = self.serial_is_synthetic
         return data
 
