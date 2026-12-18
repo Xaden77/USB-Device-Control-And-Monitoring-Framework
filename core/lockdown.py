@@ -1,161 +1,164 @@
-"""Spoofing and BadUSB indicators for newly connected devices.
+"""Temporary machine-wide USB storage lockdown.
 
-The policy engine answers "is this device allowed?". This module asks a
-different question: "is this device lying about what it is?" It compares
-the device with everything the framework has seen before (the audit
-database) and with the allowlist.
+`lockdown on` does two things:
+  1. tells the OS not to load USB storage drivers, so no drive plugged in
+     afterwards can be used (allowlisted ones included);
+  2. disables the disk devices of drives that are already connected.
 
-Checks
-  badusb_combo            a storage device that also presents a keyboard /
-                          HID interface (classic BadUSB: a "flash drive"
-                          that types commands)
-  capability_change       a known identity (VID+PID+serial) that used to be
-                          plain storage now presents HID, or the reverse
-                          (re-flashed firmware)
-  serial_identity_mismatch  a unique serial seen before under a different
-                          VID/PID (cloned or forged serial)
-  allowlist_serial_spoof  serial of an allowlisted device, but VID/PID that
-                          differ from the rule (impersonating a trusted
-                          device)
-  new_hid                 a keyboard/HID device never seen before was
-                          plugged in while the monitor was running
+`lockdown off` (or the expiry time passing) undoes exactly that: the
+driver settings go back to what they were before, and only the disks the
+lockdown disabled are re-enabled (devices blocked by policy stay blocked).
 
-Only unique serials are used for identity history: Windows-made serials
-and placeholders such as 000000000 are shared by unrelated devices and
-would produce false alarms.
+The lockdown applies in both audit and enforce mode: it is an explicit
+administrator action, not a policy verdict.
 
-Findings are indicators, not proof; they are logged as alerts and, when
-`block_on_spoof` is on, turn an "allow" verdict for storage into "block".
+State lives in the audit database's settings table, so the CLI, the GUI
+and a running monitor all see the same lockdown. Expiry is checked by the
+running monitor (about every 30 seconds) and whenever `lockdown status` is
+run; if neither runs, the lockdown stays on until one does.
 """
 
-from dataclasses import dataclass
-from typing import List, Set
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Optional, Tuple
 
-from core.device_model import USBDevice
-
-DEFAULTS = {
-    "enabled": True,
-    "alert_new_hid": True,
-    "block_on_spoof": True,
-}
-
-# Kinds that justify overriding an allow decision (block_on_spoof).
-BLOCKING_KINDS = {"badusb_combo", "capability_change",
-                  "serial_identity_mismatch", "allowlist_serial_spoof"}
+_ACTIVE = "lockdown_active"
+_UNTIL = "lockdown_until"
+_TOKEN = "lockdown_token"
+_SINCE = "lockdown_since"
 
 
-@dataclass(frozen=True)
-class Finding:
-    kind: str
-    severity: str          # "warning" | "alert"
-    message: str
-
-    @property
-    def blocking(self) -> bool:
-        return self.kind in BLOCKING_KINDS
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
-def settings(config: dict) -> dict:
-    merged = dict(DEFAULTS)
-    merged.update(config or {})
-    return merged
+def _iso(moment: datetime) -> str:
+    return moment.isoformat(timespec="seconds")
 
 
-def _capabilities(device_type, hid_classes) -> Set[str]:
-    caps = set()
-    if device_type == "storage":
-        caps.add("storage")
-    if device_type == "hid" or hid_classes:
-        caps.add("hid")
-    return caps
-
-
-class ThreatDetector:
-    def __init__(self, database):
+class StorageLockdown:
+    def __init__(self, adapter, database, logger, clock=_now):
+        self.adapter = adapter
         self.db = database
+        self.log = logger
+        self._clock = clock
 
-    def inspect(self, device: USBDevice, policy, startup: bool = False
-                ) -> List[Finding]:
-        """Call BEFORE the device_connected event for this arrival is
-        written, so the history only contains earlier sightings."""
-        cfg = settings(getattr(policy, "threat_detection", {}))
-        if not cfg["enabled"]:
-            return []
-        findings: List[Finding] = []
-        label = device.label()
+    # --------------------------------------------------------- state
 
-        # 1. Storage + keyboard/HID in one device.
-        if device.is_storage and device.hid_classes:
-            kinds = ", ".join(device.hid_classes)
-            findings.append(Finding(
-                "badusb_combo", "alert",
-                f"Possible BadUSB: storage device {label} also presents "
-                f"HID interfaces ({kinds})"))
+    def is_active(self) -> bool:
+        return self.db.get_setting(_ACTIVE) == "1"
 
-        unique = device.has_unique_serial
-        now_caps = _capabilities(device.device_type, device.hid_classes)
+    def until(self) -> Optional[datetime]:
+        value = self.db.get_setting(_UNTIL)
+        return datetime.fromisoformat(value) if value else None
 
-        # 2. Same identity, different capabilities than before.
-        if unique and device.vid and device.pid:
-            history = self.db.device_sightings(device.vid, device.pid,
-                                               device.serial)
-            before: Set[str] = set()
-            for row in history:
-                before |= _capabilities(row["device_type"],
-                                        row["details"].get("hid_classes"))
-            gained = now_caps - before
-            if before and gained:
-                findings.append(Finding(
-                    "capability_change", "alert",
-                    f"Suspicious device: {label} was previously seen as "
-                    f"{'+'.join(sorted(before))} but now presents "
-                    f"{'+'.join(sorted(now_caps))} (possible re-flashed "
-                    "firmware)"))
+    def status(self) -> dict:
+        return {
+            "active": self.is_active(),
+            "since": self.db.get_setting(_SINCE),
+            "until": self.db.get_setting(_UNTIL) or None,
+            "drivers_locked": self.adapter.storage_locked(),
+            "disabled_disks": len(self.db.list_blocked(reason="lockdown")),
+        }
 
-        # 3. Unique serial seen before with another VID/PID.
-        if unique:
-            others = {(r["vid"], r["pid"])
-                      for r in self.db.device_sightings(serial=device.serial)
-                      if r["vid"] and r["pid"]
-                      and (r["vid"].upper(), r["pid"].upper())
-                      != (device.vid, device.pid)}
-            if others:
-                seen = ", ".join(f"{v}:{p}" for v, p in sorted(others))
-                findings.append(Finding(
-                    "serial_identity_mismatch", "alert",
-                    f"Suspicious device with spoofed serial detected: "
-                    f"{label} uses a serial previously seen on VID:PID "
-                    f"{seen}"))
+    # -------------------------------------------------------- actions
 
-        # 4. Allowlisted serial with the wrong VID/PID.
-        if device.serial:
-            for rule in getattr(policy, "allowlist", []):
-                if (rule.serial and rule.serial == device.serial
-                        and ((rule.vid and rule.vid != device.vid)
-                             or (rule.pid and rule.pid != device.pid))):
-                    findings.append(Finding(
-                        "allowlist_serial_spoof", "alert",
-                        f"Suspicious device with spoofed serial detected: "
-                        f"{label} carries the serial of allowlisted device "
-                        f"{rule.describe()} but a different VID/PID"))
-                    break
+    def enable(self, minutes: Optional[int] = None,
+               include_connected: bool = True) -> Tuple[bool, str]:
+        if minutes is not None and minutes <= 0:
+            return False, "Minutes must be a positive number"
+        until = (_iso(self._clock() + timedelta(minutes=minutes))
+                 if minutes else "")
 
-        # 5. Brand-new keyboard/HID plugged in while we were watching.
-        if (cfg["alert_new_hid"] and not startup and "hid" in now_caps
-                and not device.is_storage):
-            if device.vid and device.pid:
-                seen_before = self.db.device_sightings(
-                    device.vid, device.pid,
-                    device.serial if unique else None)
-            else:
-                seen_before = []
-            if not seen_before:
-                keyboard = device.has_keyboard
-                findings.append(Finding(
-                    "new_hid", "alert" if keyboard else "warning",
-                    f"New {'keyboard' if keyboard else 'HID'} device "
-                    f"connected: {label}. Keystroke-injection devices "
-                    "(BadUSB, Rubber Ducky) appear as keyboards; confirm "
-                    "this one is expected"))
+        if self.is_active():                     # just change the expiry
+            self.db.set_setting(_UNTIL, until)
+            text = (f"Lockdown already active; now lasts until {until} UTC"
+                    if until else "Lockdown already active; now has no end time")
+            self.log.record("storage_lockdown", text, severity="alert",
+                            action="extend", until=until or None)
+            return True, text
 
-        return findings
+        if not self.adapter.is_privileged():
+            return False, "Administrator privileges are required"
+        ok, message, token = self.adapter.lock_storage()
+        if not ok:
+            self.log.record("enforcement_error",
+                            f"Storage lockdown failed: {message}",
+                            severity="error")
+            return False, message
+
+        self.db.set_setting(_TOKEN, json.dumps(token))
+        self.db.set_setting(_UNTIL, until)
+        self.db.set_setting(_SINCE, _iso(self._clock()))
+        self.db.set_setting(_ACTIVE, "1")
+
+        disabled, failed = (self._disable_connected() if include_connected
+                            else (0, 0))
+        text = ("USB STORAGE LOCKDOWN ON"
+                + (f" until {until} UTC" if until else " (no end time)")
+                + f" | {message}"
+                + (f" | {disabled} connected disk(s) disabled" if disabled else "")
+                + (f" | {failed} could not be disabled" if failed else ""))
+        self.log.record("storage_lockdown", text, severity="alert",
+                        action="on", until=until or None,
+                        disabled_disks=disabled, failed_disks=failed)
+        return True, text
+
+    def disable(self, why: str = "manual") -> Tuple[bool, str]:
+        if not self.is_active():
+            return True, "Lockdown is not active"
+        if not self.adapter.is_privileged():
+            return False, "Administrator privileges are required"
+        token = json.loads(self.db.get_setting(_TOKEN) or "{}")
+        ok, message = self.adapter.unlock_storage(token)
+        if not ok:
+            self.log.record("enforcement_error",
+                            f"Could not lift storage lockdown: {message}",
+                            severity="error")
+            return False, message
+
+        restored = 0
+        for row in self.db.list_blocked(reason="lockdown"):
+            done, _ = self.adapter.unblock(row["instance_id"])
+            if done:
+                self.db.remove_blocked(row["instance_id"])
+                restored += 1
+        for key in (_ACTIVE, _UNTIL, _TOKEN, _SINCE):
+            self.db.set_setting(key, None)
+
+        text = (f"USB storage lockdown OFF ({why}) | {message}"
+                + (f" | {restored} disk(s) re-enabled" if restored else "")
+                + ". Re-plug drives to use them again.")
+        self.log.record("storage_lockdown", text, action="off", reason=why,
+                        restored_disks=restored)
+        return True, text
+
+    def check_expiry(self) -> bool:
+        """Lift an expired lockdown. Returns True if it was lifted."""
+        if not self.is_active():
+            return False
+        until = self.until()
+        if until is None or self._clock() < until:
+            return False
+        return self.disable("expired")[0]
+
+    # ------------------------------------------------------- helpers
+
+    def _disable_connected(self) -> Tuple[int, int]:
+        disabled = failed = 0
+        already = {r["instance_id"] for r in self.db.list_blocked()}
+        for device in self.adapter.list_present_devices():
+            device = self.adapter.identify(device)
+            if not device.is_storage:
+                continue
+            for instance_id in device.storage_instance_ids:
+                if instance_id in already:
+                    continue
+                ok, _ = self.adapter.block(instance_id)
+                if ok:
+                    self.db.add_blocked(instance_id, device.to_dict(),
+                                        reason="lockdown")
+                    disabled += 1
+                else:
+                    failed += 1
+        return disabled, failed
